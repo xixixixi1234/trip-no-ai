@@ -32,11 +32,7 @@ const Track = {
   buffer: {},            // hotelId -> { list_ms, detail_ms } not yet sent
   start(pid) {
     this.pid = pid;
-    try {   // one-time device snapshot (server keeps the FIRST device per participant)
-      postJson("/api/device", { pid, ua: navigator.userAgent, screen: `${window.screen.width}x${window.screen.height}`,
-        viewport: `${window.innerWidth}x${window.innerHeight}`, dpr: window.devicePixelRatio || 1,
-        tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || "") });
-    } catch {}
+    /* no browser/device information is collected */
     if (!this._mm) {   // mouse travel on the search page (px; steps >400px = re-entry jumps, ignored)
       this._mm = true;
       let lx = null, ly = null;
@@ -139,7 +135,7 @@ const Track = {
 const C = {
   ink: "#122B33",
   inkSoft: "#3D5860",
-  paper: "#F7F9F8",
+  paper: "#FFFFFF",
   card: "#FFFFFF",
   sea: "#DCE9E6",
   seaDeep: "#9FBFB8",
@@ -202,6 +198,23 @@ h1, h2, h3, h4 { font-style: normal; overflow-wrap: anywhere; }
 }
 @media (max-width: 380px) {
   .wp-amenities { grid-template-columns: 1fr !important; }
+}
+
+/* card mode (one hotel at a time) — responsive */
+.wp-ct { max-width: 860px; margin: 0 auto; }
+.wp-ct-card { display: grid; grid-template-columns: minmax(220px, 300px) 1fr; }
+.wp-ct-art { position: relative; min-height: 260px; }
+.wp-ct-body { padding: 22px 26px 20px; min-width: 0; }
+@media (min-width: 1700px) {
+  .wp-ct { max-width: 980px; }
+}
+@media (max-width: 760px) {
+  .wp-ct-card { grid-template-columns: minmax(0, 1fr); }
+  .wp-ct-art { min-height: 170px; height: 170px; }
+  .wp-ct-body { padding: 16px 16px 14px; }
+}
+@media (max-width: 480px) {
+  .wp-ct .wp-choice button { flex: 1 1 100%; justify-content: center; }
 }
 
 /* hover / focus tooltip (used on the "AI summary" badge) */
@@ -893,6 +906,8 @@ function Coachmark({ steps, onDone, skippable = true }) {
     if (key === "bookmark") return [...document.querySelectorAll("button")].find(b => /Bookmark/i.test(b.textContent)) || row;
     if (key === "id") return document.getElementById("wp-idtag") || row;
     if (key === "pager") return document.querySelector('nav[aria-label="Pagination"]') || row;
+    if (key === "buttons") return row.querySelector(".wp-choice") || row;
+    if (key === "progress") return document.getElementById("wp-progress") || row;
     if (key === "back") return [...document.querySelectorAll("button")].find(b => /All destinations/i.test(b.textContent)) || row;
     return row;
   };
@@ -1900,6 +1915,139 @@ function DataBanner({ state, onRetry, onDismiss }) {
   );
 }
 
+/* ----------------------- Card mode: one hotel at a time, forced first impression ----------------------- */
+const CARD_TUT_DEFAULT = [
+  { target: "card", title: "One hotel at a time", text: "You will see hotels one by one. Review the photo, the hotel's own description, its rating and price before you decide." },
+  { target: "buttons", title: "Give your first impression", text: "**Your choice here is only a first impression — not a final decision.** Press **Save** if you might consider this hotel, **Dislike** if you would rule it out, or **Not sure** if you cannot tell yet. There are no right or wrong answers — choose by your own preference." },
+  { target: "progress", title: "Your progress", text: "The bar shows how far along you are. After you choose, the next hotel appears automatically — **you cannot go back to earlier hotels**." },
+];
+
+function CardTask({ pid, hotels, cityKey, count, showAi, neutralLabel, votes, favs, onAllDone, tutEnabled, tutSteps }) {
+  const aiSt = useAiStyle();
+  const labelColW = useLabelColW();
+  const uiAll = React.useContext(UiContext);
+  const heart = !uiAll || uiAll["save.heart"] !== false;
+  /* same hotel subset for every participant (fixed seed); display order random per participant */
+  const deck = useMemo(() => {
+    let list = hotels.filter(h => h.city === cityKey);
+    list = seededShuffle(list, `cards-subset::${cityKey}`);
+    if (count > 0 && count < list.length) list = list.slice(0, count);
+    return seededShuffle(list, `${pid || "anon"}::cards::${cityKey}`);
+  }, [hotels, cityKey, count, pid]);
+  const [idx, setIdx] = useState(null);           // null until the server tells us where to resume
+  const [busy, setBusy] = useState(false);
+  const [tut, setTut] = useState(null);
+  const shownAt = useRef(0);
+  const doneRef = useRef(false);
+  useEffect(() => { Track.listOpen = true; return () => { Track.listOpen = false; }; }, []);
+  useEffect(() => {
+    let on = true;
+    fetchJson(`/api/cards/progress?pid=${encodeURIComponent(pid || "")}`)
+      .then(d => { if (on) setIdx(Math.max(0, Math.min(Number(d && d.done) || 0, deck.length))); })
+      .catch(() => { if (on) setIdx(0); });
+    return () => { on = false; };
+  }, [pid, deck.length]);
+  const l = idx != null && idx < deck.length ? deck[idx] : null;
+  useEffect(() => {
+    if (!l) return;
+    shownAt.current = Date.now();
+    Track.enter(l.id);
+    return () => Track.leave(l.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [l && l.id]);
+  useEffect(() => {
+    if (idx != null && deck.length > 0 && idx >= deck.length && !doneRef.current) { doneRef.current = true; onAllDone(); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [idx, deck.length]);
+  useEffect(() => {
+    if (l == null || !tutEnabled || !pid) return;
+    if (localStorage.getItem("fah_tut") === "1") return;
+    setTut(Array.isArray(tutSteps) && tutSteps.length ? tutSteps : CARD_TUT_DEFAULT);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [l == null, pid]);
+  if (idx == null) return <div className="wp-text" style={{ textAlign: "center", padding: 80, color: C.inkSoft }}>Loading…</div>;
+  if (!deck.length) return <div className="wp-text" style={{ textAlign: "center", padding: 80, color: C.inkSoft }}>No hotels available for this task. Please contact the researcher.</div>;
+  if (!l) return (   // finished — the exit flow opens automatically; this panel catches "Keep browsing"
+    <div className="wp-ct wp-text" style={{ textAlign: "center", padding: "70px 20px", color: C.inkSoft }}>
+      <div style={{ fontFamily: "'Poppins', sans-serif", fontSize: 22, fontWeight: 700, color: C.ink, marginBottom: 10 }}>You have reviewed all hotels.</div>
+      <p style={{ fontSize: 14.5, margin: "0 0 18px" }}>There are no more hotels to rate.</p>
+      <button type="button" className="wp-btn wp-accent" onClick={onAllDone}
+        style={{ background: C.green, color: "#fff", border: "none", borderRadius: 99, padding: "12px 26px", fontSize: 15, fontWeight: 700, minHeight: 44 }}>
+        Finish study
+      </button>
+    </div>
+  );
+  const desc = l.about && l.about.trim() && l.about.trim() !== (l.seo || "").trim() ? l.about.trim() : (l.desc || "");
+  const choose = async (choice) => {
+    if (busy || tut) return;
+    setBusy(true);
+    const dwell = Date.now() - shownAt.current;
+    try {
+      if (choice === "save" && favs && !favs.has(l.id)) favs.toggle(l.id, "list");
+      if (choice === "dislike" && votes && votes.vote) votes.vote(l.id, "down", "list");
+    } catch {}
+    try { Track.leave(l.id); Track.flush && Track.flush(); } catch {}
+    try { await postJson("/api/cards/choice", { pid, hotelId: l.id, idx: idx + 1, choice, dwellMs: dwell, at: Date.now() }); } catch {}
+    setBusy(false);
+    setIdx(i => i + 1);
+  };
+  const pill = (extra) => ({ display: "inline-flex", alignItems: "center", gap: 8, borderRadius: 99, padding: "12px 26px",
+    fontSize: 14.5, fontWeight: 700, border: `1px solid ${C.line}`, background: C.card, color: C.ink, minHeight: 44, cursor: "pointer", opacity: busy ? 0.6 : 1, ...extra });
+  return (
+    <div className="wp-ct">
+      <div id="wp-progress" style={{ display: "flex", alignItems: "center", gap: 14, margin: "4px 0 16px" }}>
+        <span style={{ fontFamily: "'Roboto Mono', monospace", fontSize: 13, color: C.inkSoft, whiteSpace: "nowrap" }}>Hotel {Math.min(idx + 1, deck.length)} / {deck.length}</span>
+        <div style={{ flex: 1, height: 8, background: C.line, borderRadius: 99, overflow: "hidden" }} aria-hidden="true">
+          <div style={{ width: `${Math.round((idx / deck.length) * 100)}%`, height: "100%", background: C.green, borderRadius: 99, transition: "width .3s" }} />
+        </div>
+      </div>
+      <article className="wp-row wp-ct-card" onMouseEnter={() => Track.hoverStart(l.id)} onMouseLeave={() => Track.hoverEnd(l.id)}
+        style={{ background: C.card, border: `1px solid ${C.line}`, borderRadius: 18, boxShadow: "0 10px 28px rgba(18,43,51,.08)", overflow: "hidden" }}>
+        <HoverZone hotelId={l.id} z="photo" className="wp-ct-art">
+          <CityArt className="wp-art" gradient={l.gradient} image={l.image} imageFallback={l.imageRemote} />
+        </HoverZone>
+        <div className="wp-text wp-ct-body">
+          <HoverZone hotelId={l.id} z="title"><div className="wp-text" style={{ fontFamily: "'Poppins', sans-serif", fontSize: aiSt.titlePx, fontWeight: aiSt.titleBold ? 700 : 400, color: C.ink, lineHeight: 1.25 }}>{l.name}</div></HoverZone>
+          <Zone hotelId={l.id} z="rating" style={{ display: "flex", alignItems: "center", gap: 7, margin: "7px 0 14px" }}>
+            <Buoys value={l.rating || 0} size={aiSt.ratingPx - 1.5} />
+            <span style={{ fontWeight: aiSt.ratingBold ? 700 : 400, fontSize: aiSt.ratingPx }}>{(l.rating || 0).toFixed(1)}</span>
+            <span style={{ color: C.inkSoft, fontSize: aiSt.ratingPx - 1 }}>({(l.reviewCount || 0).toLocaleString()})</span>
+          </Zone>
+          {desc ? (
+            <Zone hotelId={l.id} z="desc" style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 12 }}>
+              <DescBadge w={labelColW} />
+              <p className="wp-text" style={{ fontSize: aiSt.descPx, fontWeight: aiSt.descBold ? 600 : 400, lineHeight: 1.6, color: aiSt.descColor || C.ink, margin: 0, ...(aiSt.descMode === "first" ? {} : { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }) }}>{aiSt.descMode === "first" ? firstSentence(desc) : desc}</p>
+            </Zone>
+          ) : null}
+          {showAi && l.seo ? (
+            <Zone hotelId={l.id} z="ai" style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 12, ...(aiSt.box ? { background: "#FDF3ED", border: `1.5px solid ${C.buoy}`, borderRadius: 10, padding: "10px 12px" } : {}) }}>
+              <AiBadge w={labelColW} />
+              <p className="wp-text" style={{ fontSize: aiSt.aiPx, lineHeight: 1.6, color: aiSt.aiColor || (aiSt.bold ? C.ink : C.inkSoft), fontWeight: aiSt.bold ? 600 : 400, margin: 0 }}>{l.seo}</p>
+            </Zone>
+          ) : null}
+          {l.price ? (
+            <Zone hotelId={l.id} z="price" style={{ margin: "4px 0 16px" }}>
+              <div style={{ fontSize: 12.5, color: C.inkSoft }}>from</div>
+              <div style={{ fontFamily: "'Poppins', sans-serif", fontSize: aiSt.pricePx, fontWeight: aiSt.priceBold ? 700 : 400, color: C.ink, lineHeight: 1.1 }}>{l.price.replace(/^from\s*/i, "")}</div>
+            </Zone>
+          ) : null}
+          <div style={{ borderTop: `1px solid ${C.line}`, paddingTop: 16 }}>
+            <p className="wp-text" style={{ fontSize: 14.5, fontWeight: 600, margin: "0 0 12px", color: C.ink }}>What is your impression of this hotel?</p>
+            <div className="wp-choice" style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+              <button type="button" disabled={busy} onClick={() => choose("save")} className="wp-btn wp-ghost" style={pill({ borderColor: C.green, color: C.green })}>
+                {heart && <HeartIcon filled={false} size={15} />}Save
+              </button>
+              <button type="button" disabled={busy} onClick={() => choose("not_sure")} className="wp-btn wp-ghost" style={pill({ color: C.inkSoft })}>{neutralLabel || "Not sure"}</button>
+              <button type="button" disabled={busy} onClick={() => choose("dislike")} className="wp-btn wp-ghost" style={pill({ borderColor: "#B3443B", color: "#B3443B" })}>✕ Dislike</button>
+            </div>
+          </div>
+        </div>
+      </article>
+      {tut && <Coachmark steps={tut} skippable={true} onDone={() => { setTut(null); shownAt.current = Date.now(); /* dwell of card 1 starts AFTER the tutorial closes */ try { localStorage.setItem("fah_tut", "1"); } catch {} if (pid) postJson("/api/tutorial-done", { pid }); }} />}
+    </div>
+  );
+}
+
 export default function App() {
   const [page, setPage] = useState({ name: "home" });
   const votes = useVotes();
@@ -1947,7 +2095,8 @@ export default function App() {
       });
     },
   }), [saveIds, pid]);
-  useEffect(() => { loadConfig().then(c => { if (c && typeof c.aiSearch === "boolean") setAi({ search: c.aiSearch, product: c.aiProduct }); if (c && c.elements) setUi({ ...c.elements, __goodbye: (c.goodbye || "").trim(), __return: (c.returnUrl || "").trim(), __returnAuto: Math.max(0, Math.min(parseInt(c.returnAutoSecs, 10) || 0, 120)), __goodbyePx: Math.min(Math.max(parseFloat(c.goodbyePx) || 16, 10), 32), __goodbyeIdPx: Math.min(Math.max(parseFloat(c.goodbyeIdPx) || 22, 10), 60), __saveSize: c.saveSize || "lg", __aiStyle: c.aiStyle || {} }); }).catch(() => {}); }, []);
+  useEffect(() => { loadConfig().then(c => { if (c && typeof c.aiSearch === "boolean") setAi({ search: c.aiSearch, product: c.aiProduct }); if (c && c.elements) setUi({ ...c.elements, __goodbye: (c.goodbye || "").trim(), __return: (c.returnUrl || "").trim(), __returnAuto: Math.max(0, Math.min(parseInt(c.returnAutoSecs, 10) || 0, 120)), __goodbyePx: Math.min(Math.max(parseFloat(c.goodbyePx) || 16, 10), 32), __goodbyeIdPx: Math.min(Math.max(parseFloat(c.goodbyeIdPx) || 22, 10), 60), __saveSize: c.saveSize || "lg", __aiStyle: c.aiStyle || {},
+__mode: c.studyMode === "cards" ? "cards" : "browse", __cardsCity: c.cardsCity || "london", __cardsCount: parseInt(c.cardsCount, 10) || 0, __neutralLabel: (typeof c.neutralLabel === "string" && c.neutralLabel.trim()) || "Not sure", __tutCards: Array.isArray(c.tutorialStepsCards) && c.tutorialStepsCards.length ? c.tutorialStepsCards : null }); }).catch(() => {}); }, []);
 
   const loadData = async (isRetry = false) => {
     setDataState(s => ({ status: isRetry ? "error" : "loading", retrying: isRetry }));
@@ -2039,7 +2188,7 @@ export default function App() {
       <style>{GLOBAL_CSS}</style>
       {!pid && !previewGoodbye && <ParticipantModal onSubmit={startSession} />}
       <header style={{
-        position: "sticky", top: 0, zIndex: 10, background: "rgba(247,249,248,0.92)",
+        position: "sticky", top: 0, zIndex: 10, background: "rgba(255,255,255,0.92)",
         backdropFilter: "blur(8px)", borderBottom: `1px solid ${C.line}`,
       }}>
         <div className="wp-header" style={{ maxWidth: 1080, margin: "0 auto", padding: "10px 16px" }}>
@@ -2061,7 +2210,13 @@ export default function App() {
 
       <main className="wp-main" style={{ maxWidth: 1080, margin: "0 auto", padding: "20px 20px 60px" }}>
         <DataBanner state={dataState} onRetry={() => loadData(true)} onDismiss={() => setDataState({ status: "ok", retrying: false })} />
-        {page.name === "home" && (
+        {ui.__mode === "cards" && pid && !finished && (
+          <CardTask pid={pid} hotels={hotels} cityKey={ui.__cardsCity || "london"} count={ui.__cardsCount || 0}
+            showAi={ai.search} neutralLabel={ui.__neutralLabel} votes={votes} favs={savesApi}
+            tutEnabled={ui.tutorial !== false} tutSteps={ui.__tutCards}
+            onAllDone={() => setConfirmExit(true)} />
+        )}
+        {ui.__mode !== "cards" && page.name === "home" && (
           <HomePage
             pid={pid}
             favs={favs}
@@ -2070,7 +2225,7 @@ export default function App() {
             onOpenCity={key => go({ name: "city", cityKey: key })}
           />
         )}
-        {page.name === "city" && (
+        {ui.__mode !== "cards" && page.name === "city" && (
           <CityPage
             cityKey={page.cityKey}
             pid={pid}
@@ -2083,7 +2238,7 @@ export default function App() {
             onOpen={l => go({ name: "detail", listing: l, from: "city", cityKey: page.cityKey })}
           />
         )}
-        {page.name === "detail" && (
+        {ui.__mode !== "cards" && page.name === "detail" && (
           <DetailPage
             listing={page.listing}
             votes={votes}
@@ -2130,7 +2285,7 @@ export default function App() {
           Finish study
         </button>
       )}
-      <SavesFab allHotels={hotels} onOpen={l => { Track.click(l.id); go({ name: "detail", listing: l, from: "saves", cityKey: l.city }); }} />
+      {ui.__mode !== "cards" && <SavesFab allHotels={hotels} onOpen={l => { Track.click(l.id); go({ name: "detail", listing: l, from: "saves", cityKey: l.city }); }} />}
     </div>
     </SavesContext.Provider>
     </UiContext.Provider>
